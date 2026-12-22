@@ -782,50 +782,59 @@ impl<P: RemoteFsPool> Download<'_, P> {
             let max_in_flight = MAX_IN_FLIGHT * handles.len();
             let max_ready = max_in_flight * 2;
             let mut next_handle = 0usize;
-            while next_write < size {
-                while reads.len() < max_in_flight
-                    && (!remainders.is_empty()
-                        || (next_request < size && (reads.is_empty() || ready.len() < max_ready)))
-                {
-                    control.check()?;
-                    let (at, len) = remainders.pop().unwrap_or_else(|| {
-                        let len = (size - next_request).min(u64::from(CHUNK)) as u32;
-                        let request = (next_request, len);
-                        next_request += u64::from(len);
-                        request
-                    });
-                    let (read_slot, handle) = &handles[next_handle % handles.len()];
-                    next_handle = next_handle.wrapping_add(1);
-                    let fs = self.pool.session(*read_slot);
-                    let handle = handle.as_str();
-                    reads.push(async move {
-                        let bytes = control.run(fs.read(handle, at, len)).await;
-                        (at, len, bytes)
-                    });
+            let write_result: Result<()> = async {
+                while next_write < size {
+                    while reads.len() < max_in_flight {
+                        if remainders.is_empty()
+                            && (next_request >= size
+                                || (!reads.is_empty() && ready.len() >= max_ready))
+                        {
+                            break;
+                        }
+                        control.check()?;
+                        let (at, len) = remainders.pop().unwrap_or_else(|| {
+                            let len = (size - next_request).min(u64::from(CHUNK)) as u32;
+                            let request = (next_request, len);
+                            next_request += u64::from(len);
+                            request
+                        });
+                        let (read_slot, handle) = &handles[next_handle % handles.len()];
+                        next_handle = next_handle.wrapping_add(1);
+                        let fs = self.pool.session(*read_slot);
+                        let handle = handle.as_str();
+                        reads.push(async move {
+                            let bytes = control.run(fs.read(handle, at, len)).await;
+                            (at, len, bytes)
+                        });
+                    }
+                    let (at, len, bytes) = reads
+                        .next()
+                        .await
+                        .ok_or_else(|| anyhow!(DownloadError::PipelineEnded))?;
+                    let mut bytes = match bytes? {
+                        Some(bytes) if !bytes.is_empty() => bytes,
+                        _ => bail!(DownloadError::SourceShrank),
+                    };
+                    let got = bytes.len().min(len as usize);
+                    if got < len as usize {
+                        remainders.push((at + got as u64, len - got as u32));
+                    }
+                    bytes.truncate(got);
+                    ready.insert(at, bytes);
+                    while let Some(chunk) = ready.remove(&next_write) {
+                        writer.write_all(&chunk).await?;
+                        next_write += chunk.len() as u64;
+                        self.meter
+                            .borrow_mut()
+                            .advance(file, chunk.len() as u64, next_write, control);
+                    }
                 }
-                let (at, len, bytes) = reads
-                    .next()
-                    .await
-                    .ok_or_else(|| anyhow!(DownloadError::PipelineEnded))?;
-                let mut bytes = match bytes? {
-                    Some(bytes) if !bytes.is_empty() => bytes,
-                    _ => bail!(DownloadError::SourceShrank),
-                };
-                let got = bytes.len().min(len as usize);
-                if got < len as usize {
-                    remainders.push((at + got as u64, len - got as u32));
-                }
-                bytes.truncate(got);
-                ready.insert(at, bytes);
-                while let Some(chunk) = ready.remove(&next_write) {
-                    writer.write_all(&chunk).await?;
-                    next_write += chunk.len() as u64;
-                    self.meter
-                        .borrow_mut()
-                        .advance(file, chunk.len() as u64, next_write, control);
-                }
+                Ok(())
             }
-            writer.flush().await?;
+            .await;
+            let flushed = writer.flush().await;
+            write_result?;
+            flushed?;
             Ok(())
         }
         .await;
