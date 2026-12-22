@@ -824,9 +824,12 @@ impl<P: RemoteFsPool> Download<'_, P> {
                     while let Some(chunk) = ready.remove(&next_write) {
                         writer.write_all(&chunk).await?;
                         next_write += chunk.len() as u64;
-                        self.meter
-                            .borrow_mut()
-                            .advance(file, chunk.len() as u64, next_write, control);
+                        self.meter.borrow_mut().advance(
+                            file,
+                            chunk.len() as u64,
+                            next_write,
+                            control,
+                        );
                     }
                 }
                 Ok(())
