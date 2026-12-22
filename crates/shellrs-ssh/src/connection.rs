@@ -575,6 +575,7 @@ fn ssh_config(legacy: bool) -> Arc<client::Config> {
     Arc::new(client::Config {
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
         keepalive_max: KEEPALIVE_MAX,
+        window_size: 16 * 1024 * 1024,
         nodelay: true,
         preferred: super::algorithms::preferred(legacy),
         gex: client::GexParams::new(

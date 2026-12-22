@@ -14,7 +14,7 @@ use crate::explorer::{
 };
 use crate::i18n::t;
 use crate::network::{NetworkSettings, ProxyMode};
-use crate::sftp::{DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
+use crate::sftp::{DEFAULT_MULTI_CONNECTION, DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
 use crate::terminal::{
     ClickAction, DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, FONT_SIZE_RANGE, HighlightRule,
     LINE_HEIGHT_RANGE, TerminalCursorStyle, TerminalInteraction, TerminalTheme,
@@ -358,12 +358,16 @@ pub struct TransferSettings {
     /// 最大同时传输数量: how many files of an upload or a download move at
     /// once; the rest wait their turn.
     pub parallel: usize,
+    /// Open additional SSH/SFTP connections during a batch transfer when
+    /// the server allows non-interactive logins.
+    pub multi_connection: bool,
 }
 
 impl Default for TransferSettings {
     fn default() -> Self {
         Self {
             parallel: DEFAULT_PARALLEL_TRANSFERS,
+            multi_connection: DEFAULT_MULTI_CONNECTION,
         }
     }
 }
@@ -1649,14 +1653,22 @@ mod tests {
     #[test]
     fn transfers_run_three_at_once_unless_the_file_says_otherwise() {
         assert_eq!(AppSettings::default().transfers.parallel, 3);
+        assert!(AppSettings::default().transfers.multi_connection);
         let settings: AppSettings = serde_json::from_str(r#"{"transfers":{}}"#).unwrap();
         assert_eq!(settings.transfers.parallel, 3);
+        assert!(settings.transfers.multi_connection);
         let settings: AppSettings =
-            serde_json::from_str(r#"{"transfers":{"parallel":6}}"#).unwrap();
-        assert_eq!(settings.normalized().transfers.parallel, 6);
+            serde_json::from_str(r#"{"transfers":{"parallel":6,"multi_connection":false}}"#)
+                .unwrap();
+        let settings = settings.normalized();
+        assert_eq!(settings.transfers.parallel, 6);
+        assert!(!settings.transfers.multi_connection);
         for (written, kept) in [(0, 1), (50, 10)] {
             let settings = AppSettings {
-                transfers: TransferSettings { parallel: written },
+                transfers: TransferSettings {
+                    parallel: written,
+                    ..TransferSettings::default()
+                },
                 ..AppSettings::default()
             };
             assert_eq!(settings.normalized().transfers.parallel, kept);

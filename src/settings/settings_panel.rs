@@ -29,7 +29,9 @@ use crate::cli::{AgentKind, BinaryStatus, CliIntegration, IntegrationStatus, Ski
 use crate::explorer::{FileIcon, FileIconKind};
 use crate::host::HostStore;
 use crate::i18n::t;
-use crate::sftp::{DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
+use crate::sftp::{
+    DEFAULT_MULTI_CONNECTION, DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE,
+};
 use crate::shared::{ClosableTabTitle, Segment, SegmentedControl, close_tab_items, tab_bar_suffix};
 use crate::sync::SyncService;
 use crate::terminal::{
@@ -844,15 +846,41 @@ fn sftp_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
         panel.temporary_folder.clone(),
         panel.store.clone(),
     );
+    let (multi_conn_reader, multi_conn_writer) = (panel.store.clone(), panel.store.clone());
     vec![
         SettingGroup::new()
             .title(t!("settings.sftp.transfers"))
-            .items([SettingItem::new(
-                t!("settings.sftp.parallel"),
-                parallel_transfers_field(&panel.store),
-            )
-            .description(t!("settings.sftp.parallel_description"))
-            .keywords(keywords(t!("settings.sftp.parallel_keywords")))]),
+            .items([
+                SettingItem::new(
+                    t!("settings.sftp.parallel"),
+                    parallel_transfers_field(&panel.store),
+                )
+                .description(t!("settings.sftp.parallel_description"))
+                .keywords(keywords(t!("settings.sftp.parallel_keywords"))),
+                SettingItem::new(
+                    t!("settings.sftp.multi_connection"),
+                    SettingField::switch(
+                        move |cx| {
+                            multi_conn_reader
+                                .read(cx)
+                                .settings()
+                                .transfers
+                                .multi_connection
+                        },
+                        move |on, cx| {
+                            multi_conn_writer.update(cx, |store, cx| {
+                                store.update(
+                                    |settings| settings.transfers.multi_connection = on,
+                                    cx,
+                                )
+                            });
+                        },
+                    )
+                    .default_value(DEFAULT_MULTI_CONNECTION),
+                )
+                .description(t!("settings.sftp.multi_connection_description"))
+                .keywords(keywords(t!("settings.sftp.multi_connection_keywords"))),
+            ]),
         // The row stacks, so a long path has the page's width.
         SettingGroup::new()
             .title(t!("settings.sftp.local_folder"))

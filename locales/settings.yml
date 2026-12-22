@@ -543,6 +543,18 @@ settings.sftp.parallel_keywords:
   zh-CN: 同时,并发,并行,上传,下载,队列,速度
   en: concurrent,parallel,simultaneous,upload,download,queue,speed
   ja: 同時,並行,並列,アップロード,ダウンロード,キュー,速度
+settings.sftp.multi_connection:
+  zh-CN: 多连接加速
+  en: Multiple connections
+  ja: 複数接続で高速化
+settings.sftp.multi_connection_description:
+  zh-CN: 批量或大文件传输时自动建立多条独立 SSH 连接以提升速度；需要交互验证的堡垒机会自动回退为单连接。
+  en: Open additional SSH connections during batch or large-file transfers for higher throughput. Servers requiring interactive authentication automatically fall back to a single connection.
+  ja: バッチ転送や大きなファイルの転送時に複数の SSH 接続を自動で張り、速度を高めます。対話認証が必要な踏み台サーバーでは自動で単一接続に戻ります。
+settings.sftp.multi_connection_keywords:
+  zh-CN: 多连接,连接池,并行,并发,加速,速度,吞吐量
+  en: multi-connection,pool,parallel,throughput,speed,fast,striped
+  ja: 複数接続,並列,高速化,速度,スループット
 settings.sftp.local_folder:
   zh-CN: 本地目录
   en: Local folder

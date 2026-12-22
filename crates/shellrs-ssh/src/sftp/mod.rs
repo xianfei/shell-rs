@@ -33,7 +33,10 @@ pub use engine::{
 };
 pub use error::*;
 pub use model::*;
-pub use parallel::{DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE, set_parallel_transfers};
+pub use parallel::{
+    DEFAULT_MULTI_CONNECTION, DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE,
+    set_multi_connection, set_parallel_transfers,
+};
 pub use worker::SftpWorker;
 
 #[cfg(test)]

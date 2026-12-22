@@ -6,7 +6,7 @@ use super::{
     Disconnect, EngineEvent, EntryKind, EventSink, Reason, RemotePath, SftpCommand, SftpError,
     TransferDetail, TransferDirection, TransferPhase, TransferProgress,
     client::RemoteFs as _,
-    client::{SftpClient, is_network_error},
+    client::{SftpClient, SftpPool, is_network_error},
     control::{Cancelled, TransferControl},
     download::DownloadBatch,
     edit::{self, ReadFailure, SaveFailure},
@@ -14,7 +14,7 @@ use super::{
     journal::{DownloadJournal, Journal},
     meter::TransferMeter,
     model::{scp_local_target, scp_remote_target},
-    operations, sync,
+    operations, parallel, sync,
     upload::UploadBatch,
 };
 use crate::{LATENCY_INTERVAL, SshConnectionConfig, SshConnector, SshPrompts};
@@ -99,10 +99,16 @@ impl TransferBatch {
     fn set_note(&mut self, note: SftpError) {
         self.meter().progress.note = Some(Reason::new(note));
     }
-    async fn run(&mut self, client: &SftpClient, control: &TransferControl) -> Result<()> {
+    fn desired_connections(&self) -> usize {
         match self {
-            Self::Upload(batch) => batch.run(client, control).await,
-            Self::Download(batch) => batch.run(client, control).await,
+            Self::Upload(batch) => batch.desired_connections(),
+            Self::Download(batch) => batch.desired_connections(),
+        }
+    }
+    async fn run(&mut self, pool: &SftpPool, control: &TransferControl) -> Result<()> {
+        match self {
+            Self::Upload(batch) => batch.run(pool, control).await,
+            Self::Download(batch) => batch.run(pool, control).await,
         }
     }
     async fn discard(&self, client: &SftpClient) -> Result<()> {
@@ -141,6 +147,49 @@ impl SftpWorker {
         *shared.write().await = Some(client.clone());
         events.send(EngineEvent::Connected { home }).await?;
         Ok(client)
+    }
+
+    async fn open_transfer_pool(
+        &self,
+        primary: Arc<SftpClient>,
+        wanted: usize,
+        control: &TransferControl,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<SftpPool> {
+        if !parallel::multi_connection() || wanted <= 1 {
+            return Ok(SftpPool::new(primary, Vec::new()));
+        }
+        let SftpRoute::Login(login) = &self.route else {
+            return Ok(SftpPool::new(primary, Vec::new()));
+        };
+        let silent =
+            Arc::new(SshPrompts::new(Arc::new(|_| false), shutdown.clone()).non_interactive());
+        let config = SshConnectionConfig::from(login);
+        let extra_count = wanted - 1;
+        let connects = (0..extra_count).map(|_| {
+            let connector = self.connector.clone();
+            let config = config.clone();
+            let silent = silent.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    SftpClient::connect(&connector, &config, silent),
+                )
+                .await
+            }
+        });
+        let results = control
+            .run(async { Ok(futures::future::join_all(connects).await) })
+            .await?;
+        let mut extras = Vec::new();
+        for result in results {
+            if let Ok(Ok(extra)) = result
+                && extra.fingerprint() == primary.fingerprint()
+            {
+                extras.push(Arc::new(extra));
+            }
+        }
+        Ok(SftpPool::new(primary, extras))
     }
 
     /// Serve `commands` until `Shutdown`, or until they close, telling
@@ -661,7 +710,20 @@ impl SftpWorker {
                 loop {
                     let connected = client.read().await.clone();
                     let result = match connected {
-                        Some(connected) => batch.run(connected.as_ref(), &control).await,
+                        Some(connected) => {
+                            match self
+                                .open_transfer_pool(
+                                    connected,
+                                    batch.desired_connections(),
+                                    &control,
+                                    &shutdown,
+                                )
+                                .await
+                            {
+                                Ok(pool) => batch.run(&pool, &control).await,
+                                Err(error) => Err(error),
+                            }
+                        }
                         None => {
                             if control.check().is_err() {
                                 Err(Cancelled.into())

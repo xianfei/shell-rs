@@ -2881,3 +2881,324 @@ async fn the_start_of_a_text_file_is_read_with_its_size() {
     ));
     let _ = process.kill().await;
 }
+
+struct PooledSession {
+    nodes: std::rc::Rc<RefCell<BTreeMap<String, Node>>>,
+    reads: Cell<usize>,
+    writes: Cell<usize>,
+}
+
+impl PooledSession {
+    fn new(nodes: std::rc::Rc<RefCell<BTreeMap<String, Node>>>) -> Self {
+        Self {
+            nodes,
+            reads: Cell::new(0),
+            writes: Cell::new(0),
+        }
+    }
+}
+
+impl RemoteFs for PooledSession {
+    async fn metadata(&self, path: &RemotePath) -> Result<Option<FileMetadata>> {
+        Ok(self
+            .nodes
+            .borrow()
+            .get(path.as_str())
+            .map(|n| n.metadata.clone()))
+    }
+    async fn stat(&self, path: &RemotePath) -> Result<Option<FileMetadata>> {
+        self.metadata(path).await
+    }
+    async fn read_dir(&self, path: &RemotePath) -> Result<Vec<DirectoryEntry>> {
+        let prefix = format!("{}/", path.as_str().trim_end_matches('/'));
+        let mut out = Vec::new();
+        for (key, node) in self.nodes.borrow().iter() {
+            if let Some(rest) = key.strip_prefix(&prefix)
+                && !rest.contains('/')
+            {
+                out.push(DirectoryEntry::new(rest, node.metadata.clone()));
+            }
+        }
+        Ok(out)
+    }
+    async fn open(&self, path: &RemotePath, create: bool) -> Result<String> {
+        let mut nodes = self.nodes.borrow_mut();
+        if create {
+            if nodes.contains_key(path.as_str()) {
+                bail!("exists");
+            }
+            nodes.insert(
+                path.to_string(),
+                Node {
+                    metadata: FileMetadata::new(EntryKind::File, 0, None, Some(0o644)),
+                    data: Vec::new(),
+                    link: String::new(),
+                    ids: (0, 0),
+                },
+            );
+        }
+        Ok(path.to_string())
+    }
+    async fn open_replace(&self, path: &RemotePath) -> Result<String> {
+        self.open(path, true).await
+    }
+    async fn open_read(&self, path: &RemotePath) -> Result<String> {
+        Ok(path.to_string())
+    }
+    async fn read(&self, handle: &str, offset: u64, len: u32) -> Result<Option<Vec<u8>>> {
+        self.reads.set(self.reads.get() + 1);
+        tokio::task::yield_now().await;
+        let nodes = self.nodes.borrow();
+        let node = nodes
+            .get(handle)
+            .ok_or_else(|| anyhow::anyhow!("file absent"))?;
+        let start = offset as usize;
+        if start >= node.data.len() {
+            return Ok(None);
+        }
+        let end = (start + len as usize).min(node.data.len());
+        Ok(Some(node.data[start..end].to_vec()))
+    }
+    async fn write(&self, handle: &str, offset: u64, bytes: Vec<u8>) -> Result<()> {
+        self.writes.set(self.writes.get() + 1);
+        tokio::task::yield_now().await;
+        let mut nodes = self.nodes.borrow_mut();
+        let node = nodes.get_mut(handle).unwrap();
+        let end = offset as usize + bytes.len();
+        node.data.resize(end.max(node.data.len()), 0);
+        node.data[offset as usize..end].copy_from_slice(&bytes);
+        node.metadata = FileMetadata::new(
+            EntryKind::File,
+            node.data.len() as u64,
+            node.metadata.modified(),
+            node.metadata.permissions(),
+        );
+        Ok(())
+    }
+    async fn close(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn attributes(
+        &self,
+        path: &RemotePath,
+        modified: Option<u32>,
+        permissions: Option<u32>,
+    ) -> Result<()> {
+        let mut nodes = self.nodes.borrow_mut();
+        let node = nodes.get_mut(path.as_str()).unwrap();
+        node.metadata = FileMetadata::new(
+            EntryKind::File,
+            node.data.len() as u64,
+            modified,
+            permissions.or(Some(0o644)),
+        );
+        Ok(())
+    }
+    async fn mkdir(&self, path: &RemotePath) -> Result<()> {
+        self.nodes.borrow_mut().insert(
+            path.to_string(),
+            Node {
+                metadata: FileMetadata::new(EntryKind::Directory, 0, None, Some(0o755)),
+                data: Vec::new(),
+                link: String::new(),
+                ids: (0, 0),
+            },
+        );
+        Ok(())
+    }
+    async fn symlink(&self, target: &str, path: &RemotePath) -> Result<()> {
+        self.nodes.borrow_mut().insert(
+            path.to_string(),
+            Node {
+                metadata: FileMetadata::new(EntryKind::Symlink, 0, None, None),
+                data: Vec::new(),
+                link: target.into(),
+                ids: (0, 0),
+            },
+        );
+        Ok(())
+    }
+    async fn readlink(&self, path: &RemotePath) -> Result<String> {
+        Ok(self.nodes.borrow()[path.as_str()].link.clone())
+    }
+    async fn rename(&self, from: &RemotePath, to: &RemotePath) -> Result<()> {
+        let mut nodes = self.nodes.borrow_mut();
+        if nodes.contains_key(to.as_str()) {
+            bail!("target exists");
+        }
+        let node = nodes.remove(from.as_str()).unwrap();
+        nodes.insert(to.to_string(), node);
+        Ok(())
+    }
+    async fn remove(&self, path: &RemotePath) -> Result<()> {
+        self.nodes.borrow_mut().remove(path.as_str());
+        Ok(())
+    }
+    async fn rmdir(&self, path: &RemotePath) -> Result<()> {
+        self.nodes.borrow_mut().remove(path.as_str());
+        Ok(())
+    }
+    async fn set_properties(
+        &self,
+        _path: &RemotePath,
+        _permissions: Option<u32>,
+        _ids: Option<(u32, u32)>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn ids(&self, _path: &RemotePath) -> Result<Option<(u32, u32)>> {
+        Ok(None)
+    }
+}
+
+struct TestPool(Vec<PooledSession>);
+
+impl TestPool {
+    fn new(nodes: std::rc::Rc<RefCell<BTreeMap<String, Node>>>, count: usize) -> Self {
+        Self((0..count).map(|_| PooledSession::new(nodes.clone())).collect())
+    }
+}
+
+impl super::client::RemoteFsPool for TestPool {
+    type Fs = PooledSession;
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn session(&self, index: usize) -> &PooledSession {
+        &self.0[index % self.0.len()]
+    }
+}
+
+fn insert_file(nodes: &RefCell<BTreeMap<String, Node>>, path: &str, data: Vec<u8>) {
+    nodes.borrow_mut().insert(
+        path.into(),
+        Node {
+            metadata: FileMetadata::new(EntryKind::File, data.len() as u64, Some(100), Some(0o644)),
+            data,
+            link: String::new(),
+            ids: (0, 0),
+        },
+    );
+}
+
+#[test]
+fn parallel_download_spreads_files_across_pool_sessions() {
+    runtime().block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let nodes = std::rc::Rc::new(RefCell::new(BTreeMap::new()));
+        for i in 0..4 {
+            insert_file(&nodes, &format!("/srv/f{i}.bin"), vec![i as u8; 1024]);
+        }
+        let pool = TestPool::new(nodes, 3);
+        let answers = Answers::new(vec![]);
+        let sources = (0..4)
+            .map(|i| remote_path(&format!("/srv/f{i}.bin")))
+            .collect();
+        let request = DownloadRequest::new(sources, out.clone()).unwrap();
+        let mut batch = DownloadBatch::scan(
+            &request,
+            "test@remote",
+            "host-key",
+            DownloadJournal::new(tmp.path().join("journal")),
+            pool.0.first().unwrap(),
+            &answers.control,
+        )
+        .await
+        .unwrap();
+        super::parallel::set_parallel_transfers(3);
+        batch.run(&pool, &answers.control).await.unwrap();
+
+        for i in 0..4 {
+            assert_eq!(
+                std::fs::read(out.join(format!("f{i}.bin"))).unwrap(),
+                vec![i as u8; 1024]
+            );
+        }
+        let used = pool.0.iter().filter(|s| s.reads.get() > 0).count();
+        assert!(used >= 2, "expected multiple sessions used, got {used}");
+    });
+}
+
+#[test]
+fn single_large_file_download_stripes_across_pool_sessions() {
+    runtime().block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let size = 17 * 1024 * 1024;
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let nodes = std::rc::Rc::new(RefCell::new(BTreeMap::new()));
+        insert_file(&nodes, "/srv/large.bin", payload.clone());
+        let pool = TestPool::new(nodes, 3);
+        let answers = Answers::new(vec![]);
+        let request = DownloadRequest::new(vec![remote_path("/srv/large.bin")], out.clone())
+            .unwrap();
+        let mut batch = DownloadBatch::scan(
+            &request,
+            "test@remote",
+            "host-key",
+            DownloadJournal::new(tmp.path().join("journal")),
+            pool.0.first().unwrap(),
+            &answers.control,
+        )
+        .await
+        .unwrap();
+        super::parallel::set_parallel_transfers(3);
+        assert_eq!(batch.desired_connections(), 3);
+        batch.run(&pool, &answers.control).await.unwrap();
+
+        assert_eq!(std::fs::read(out.join("large.bin")).unwrap(), payload);
+        let used = pool.0.iter().filter(|s| s.reads.get() > 0).count();
+        assert_eq!(used, 3, "expected all 3 pool sessions to stripe reads");
+    });
+}
+
+#[test]
+fn parallel_upload_spreads_files_across_pool_sessions() {
+    runtime().block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sources = Vec::new();
+        for i in 0..4 {
+            let path = tmp.path().join(format!("u{i}.bin"));
+            std::fs::write(&path, vec![i as u8; 1024]).unwrap();
+            sources.push(path);
+        }
+        let nodes = std::rc::Rc::new(RefCell::new(BTreeMap::new()));
+        nodes.borrow_mut().insert(
+            "/srv".into(),
+            Node {
+                metadata: FileMetadata::new(EntryKind::Directory, 0, None, Some(0o755)),
+                data: Vec::new(),
+                link: String::new(),
+                ids: (0, 0),
+            },
+        );
+        let pool = TestPool::new(nodes.clone(), 3);
+        let answers = Answers::new(vec![]);
+        let request = UploadRequest::new(sources, remote_path("/srv")).unwrap();
+        let mut batch = UploadBatch::scan(
+            &request,
+            "test@remote",
+            "host-key",
+            Journal::new(tmp.path().join("journal")),
+            &answers.control,
+        )
+        .await
+        .unwrap();
+        super::parallel::set_parallel_transfers(3);
+        batch.run(&pool, &answers.control).await.unwrap();
+
+        for i in 0..4 {
+            assert_eq!(
+                nodes.borrow()[&format!("/srv/u{i}.bin")].data,
+                vec![i as u8; 1024]
+            );
+        }
+        let used = pool.0.iter().filter(|s| s.writes.get() > 0).count();
+        assert!(used >= 2, "expected multiple sessions used, got {used}");
+    });
+}

@@ -10,7 +10,7 @@ use super::{
     DownloadError, DownloadRequest, EntryKind, FileMetadata, RESUME_THRESHOLD, Reason, RemotePath,
     SftpError, TransferAnswer, TransferChoice, TransferDetail, TransferDirection, TransferPhase,
     TransferQuestionKind,
-    client::{RemoteFs, is_network_error},
+    client::{RemoteFs, RemoteFsPool, is_network_error},
     control::{Cancelled, TargetGuard, TransferControl},
     file_size,
     journal::{DownloadJournal, DownloadRecord, partial_path, remove_if_present, sync_file},
@@ -27,8 +27,10 @@ use std::{
 };
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
-const CHUNK: u32 = 32 * 1024;
-const MAX_IN_FLIGHT: usize = 16;
+const CHUNK: u32 = 64 * 1024;
+const MAX_IN_FLIGHT: usize = 64;
+const IO_BUFFER_SIZE: usize = 1024 * 1024;
+const MULTI_CONN_FILE_THRESHOLD: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 struct DownloadItem {
@@ -200,12 +202,32 @@ impl DownloadBatch {
         self.pending.is_empty()
     }
 
-    pub async fn run<F: RemoteFs>(&mut self, fs: &F, control: &TransferControl) -> Result<()> {
+    /// How many SFTP sessions this batch can usefully keep busy.
+    pub fn desired_connections(&self) -> usize {
+        let limit = parallel::parallel_transfers();
+        let mut files = 0usize;
+        for item in &self.items {
+            if item.metadata.kind() == EntryKind::File {
+                if item.metadata.size() >= MULTI_CONN_FILE_THRESHOLD {
+                    return limit;
+                }
+                files += 1;
+            }
+        }
+        files.min(limit).max(1)
+    }
+
+    pub async fn run<P: RemoteFsPool>(
+        &mut self,
+        pool: &P,
+        control: &TransferControl,
+    ) -> Result<()> {
         self.meter.phase(TransferPhase::Transferring, control);
         // Its borrows of the batch end with the block.
         let result = {
             let download = Download {
-                fs,
+                pool,
+                in_use: RefCell::new(vec![0; pool.len().max(1)]),
                 control,
                 endpoint: &self.endpoint,
                 host_key: &self.host_key,
@@ -249,9 +271,24 @@ impl DownloadBatch {
     }
 }
 
+struct SlotGuard<'a> {
+    in_use: &'a RefCell<Vec<usize>>,
+    slots: Vec<usize>,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.in_use.borrow_mut();
+        for &slot in &self.slots {
+            counts[slot] = counts[slot].saturating_sub(1);
+        }
+    }
+}
+
 /// One run of a batch: what its items share while several are in flight.
-struct Download<'a, R> {
-    fs: &'a R,
+struct Download<'a, P> {
+    pool: &'a P,
+    in_use: RefCell<Vec<usize>>,
     control: &'a TransferControl,
     endpoint: &'a str,
     host_key: &'a str,
@@ -266,7 +303,43 @@ struct Download<'a, R> {
     asking: tokio::sync::Mutex<()>,
 }
 
-impl<R: RemoteFs> Download<'_, R> {
+impl<P: RemoteFsPool> Download<'_, P> {
+    fn acquire_slot(&self) -> (usize, SlotGuard<'_>) {
+        let slot = {
+            let mut counts = self.in_use.borrow_mut();
+            let (slot, _) = counts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, count)| **count)
+                .unwrap_or((0, &0));
+            counts[slot] += 1;
+            slot
+        };
+        (
+            slot,
+            SlotGuard {
+                in_use: &self.in_use,
+                slots: vec![slot],
+            },
+        )
+    }
+
+    fn acquire_idle_slots(&self, exclude: usize) -> SlotGuard<'_> {
+        let mut slots = Vec::new();
+        {
+            let mut counts = self.in_use.borrow_mut();
+            for (slot, count) in counts.iter_mut().enumerate() {
+                if slot != exclude && *count == 0 {
+                    *count += 1;
+                    slots.push(slot);
+                }
+            }
+        }
+        SlotGuard {
+            in_use: &self.in_use,
+            slots,
+        }
+    }
     /// Whether `next` goes in a folder that is still being made.
     fn waits(&self, next: usize, running: &[usize]) -> bool {
         let items = self.items.borrow();
@@ -294,6 +367,7 @@ impl<R: RemoteFs> Download<'_, R> {
             format!("local\0{}", item.target.display()),
             DownloadError::TargetBusy,
         )?;
+        let (slot, _slot_guard) = self.acquire_slot();
         loop {
             let blocked = self
                 .blocked_directories
@@ -305,7 +379,7 @@ impl<R: RemoteFs> Download<'_, R> {
             } else if let Some(reason) = &item.error {
                 reason.clone()
             } else {
-                match self.download_item(&item, file).await {
+                match self.download_item(&item, slot, file).await {
                     Ok(true) => {
                         self.meter.borrow_mut().settle(
                             file,
@@ -358,7 +432,7 @@ impl<R: RemoteFs> Download<'_, R> {
                     self.endpoint,
                     self.host_key,
                     self.journal.clone(),
-                    self.fs,
+                    self.pool.primary(),
                     self.control,
                 )
                 .await?;
@@ -462,7 +536,7 @@ impl<R: RemoteFs> Download<'_, R> {
         Ok(answer.choice() == TransferChoice::Overwrite)
     }
 
-    async fn download_item(&self, item: &DownloadItem, file: FileId) -> Result<bool> {
+    async fn download_item(&self, item: &DownloadItem, slot: usize, file: FileId) -> Result<bool> {
         let existing = local_metadata(&item.target).await?;
         match item.metadata.kind() {
             EntryKind::Directory => match existing {
@@ -474,7 +548,10 @@ impl<R: RemoteFs> Download<'_, R> {
                 }
             },
             EntryKind::Symlink => {
-                let link = self.control.run(self.fs.readlink(&item.source)).await?;
+                let link = self
+                    .control
+                    .run(self.pool.session(slot).readlink(&item.source))
+                    .await?;
                 if let Some(existing) = &existing
                     && !self.approve(&item.target, existing, false).await?
                 {
@@ -485,9 +562,9 @@ impl<R: RemoteFs> Download<'_, R> {
             }
             EntryKind::Other => bail!(DownloadError::SpecialFile),
             EntryKind::File if item.metadata.size() < RESUME_THRESHOLD => {
-                self.download_small(item, existing, file).await
+                self.download_small(item, existing, slot, file).await
             }
-            EntryKind::File => self.download_regular(item, existing, file).await,
+            EntryKind::File => self.download_regular(item, existing, slot, file).await,
         }
     }
 
@@ -497,6 +574,7 @@ impl<R: RemoteFs> Download<'_, R> {
         &self,
         item: &DownloadItem,
         existing: Option<std::fs::Metadata>,
+        slot: usize,
         file: FileId,
     ) -> Result<bool> {
         // Already answered in this batch: a reconnect retries the same item.
@@ -512,7 +590,7 @@ impl<R: RemoteFs> Download<'_, R> {
             .insert(item.target.clone());
         let temporary = partial_path(&item.target);
         let placed = async {
-            self.download_file(item, &temporary, 0, file).await?;
+            self.download_file(item, &temporary, 0, slot, file).await?;
             self.place(item, &temporary, existing.as_ref(), false).await
         }
         .await;
@@ -526,6 +604,7 @@ impl<R: RemoteFs> Download<'_, R> {
         &self,
         item: &DownloadItem,
         existing: Option<std::fs::Metadata>,
+        slot: usize,
         file: FileId,
     ) -> Result<bool> {
         let temporary = partial_path(&item.target);
@@ -601,7 +680,8 @@ impl<R: RemoteFs> Download<'_, R> {
             item.target.clone(),
         );
         self.journal.save(&record).await?;
-        self.download_file(item, &temporary, offset, file).await?;
+        self.download_file(item, &temporary, offset, slot, file)
+            .await?;
         if !self
             .place(item, &temporary, existing.as_ref(), true)
             .await?
@@ -642,18 +722,46 @@ impl<R: RemoteFs> Download<'_, R> {
     }
 
     /// Read the remote file from `offset` into the partial file. Reads run
-    /// in parallel and may complete out of order or short, but the file is
-    /// written strictly in sequence: resuming trusts its length.
+    /// in parallel (striped across idle pool sessions for large files) and
+    /// may complete out of order or short, but the file is written strictly
+    /// in sequence: resuming trusts its length.
     async fn download_file(
         &self,
         item: &DownloadItem,
         temporary: &Path,
         offset: u64,
+        slot: usize,
         file: FileId,
     ) -> Result<()> {
-        let (fs, control) = (self.fs, self.control);
+        let control = self.control;
         let size = item.metadata.size();
-        let handle = control.run(fs.open_read(&item.source)).await?;
+        let primary_handle = control
+            .run(self.pool.session(slot).open_read(&item.source))
+            .await?;
+        let mut handles = vec![(slot, primary_handle)];
+        let extra_guard = if size.saturating_sub(offset) >= MULTI_CONN_FILE_THRESHOLD
+            && self.pool.len() > 1
+        {
+            let guard = self.acquire_idle_slots(slot);
+            for &extra_slot in &guard.slots {
+                match control
+                    .run(self.pool.session(extra_slot).open_read(&item.source))
+                    .await
+                {
+                    Ok(handle) => handles.push((extra_slot, handle)),
+                    Err(error) if error.is::<Cancelled>() || is_network_error(&error) => {
+                        for (s, h) in &handles {
+                            let _ = self.pool.session(*s).close(h).await;
+                        }
+                        return Err(error);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let result: Result<()> = async {
             let mut local = tokio::fs::OpenOptions::new()
                 .create(true)
@@ -663,6 +771,7 @@ impl<R: RemoteFs> Download<'_, R> {
                 .await?;
             local.set_len(offset).await?;
             local.seek(std::io::SeekFrom::Start(offset)).await?;
+            let mut writer = tokio::io::BufWriter::with_capacity(IO_BUFFER_SIZE, local);
             let mut next_request = offset;
             let mut next_write = offset;
             self.meter
@@ -671,8 +780,13 @@ impl<R: RemoteFs> Download<'_, R> {
             let mut remainders: Vec<(u64, u32)> = Vec::new();
             let mut ready: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
             let mut reads = FuturesUnordered::new();
+            let max_in_flight = MAX_IN_FLIGHT * handles.len();
+            let max_ready = max_in_flight * 2;
+            let mut next_handle = 0usize;
             while next_write < size {
-                while reads.len() < MAX_IN_FLIGHT && (!remainders.is_empty() || next_request < size)
+                while reads.len() < max_in_flight
+                    && (!remainders.is_empty()
+                        || (next_request < size && (reads.is_empty() || ready.len() < max_ready)))
                 {
                     control.check()?;
                     let (at, len) = remainders.pop().unwrap_or_else(|| {
@@ -681,6 +795,9 @@ impl<R: RemoteFs> Download<'_, R> {
                         next_request += u64::from(len);
                         request
                     });
+                    let (read_slot, handle) = &handles[next_handle % handles.len()];
+                    next_handle = next_handle.wrapping_add(1);
+                    let fs = self.pool.session(*read_slot);
                     let handle = handle.as_str();
                     reads.push(async move {
                         let bytes = control.run(fs.read(handle, at, len)).await;
@@ -691,7 +808,7 @@ impl<R: RemoteFs> Download<'_, R> {
                     .next()
                     .await
                     .ok_or_else(|| anyhow!(DownloadError::PipelineEnded))?;
-                let bytes = match bytes? {
+                let mut bytes = match bytes? {
                     Some(bytes) if !bytes.is_empty() => bytes,
                     _ => bail!(DownloadError::SourceShrank),
                 };
@@ -699,23 +816,34 @@ impl<R: RemoteFs> Download<'_, R> {
                 if got < len as usize {
                     remainders.push((at + got as u64, len - got as u32));
                 }
-                ready.insert(at, bytes[..got].to_vec());
+                bytes.truncate(got);
+                ready.insert(at, bytes);
                 while let Some(chunk) = ready.remove(&next_write) {
-                    local.write_all(&chunk).await?;
+                    writer.write_all(&chunk).await?;
                     next_write += chunk.len() as u64;
                     self.meter
                         .borrow_mut()
                         .advance(file, chunk.len() as u64, next_write, control);
                 }
             }
-            local.flush().await?;
+            writer.flush().await?;
             Ok(())
         }
         .await;
-        // Always close; the partial file's length is the resume point.
-        let close = fs.close(&handle).await;
+        // Always close every handle; the partial file's length is the resume point.
+        let mut close_error = None;
+        for (s, h) in &handles {
+            if let Err(error) = self.pool.session(*s).close(h).await
+                && close_error.is_none()
+            {
+                close_error = Some(error);
+            }
+        }
+        drop(extra_guard);
         result?;
-        close?;
+        if let Some(error) = close_error {
+            return Err(error);
+        }
         Ok(())
     }
 }

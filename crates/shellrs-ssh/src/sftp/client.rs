@@ -69,6 +69,57 @@ pub(crate) trait RemoteFs {
     async fn ids(&self, path: &RemotePath) -> Result<Option<(u32, u32)>>;
 }
 
+/// One or more SFTP sessions serving a single transfer batch. Single-session
+/// callers and tests pass a plain `&F` where `F: RemoteFs`.
+pub(crate) trait RemoteFsPool {
+    type Fs: RemoteFs;
+
+    fn len(&self) -> usize;
+    fn session(&self, index: usize) -> &Self::Fs;
+    fn primary(&self) -> &Self::Fs {
+        self.session(0)
+    }
+}
+
+impl<F: RemoteFs> RemoteFsPool for F {
+    type Fs = F;
+
+    fn len(&self) -> usize {
+        1
+    }
+
+    fn session(&self, _index: usize) -> &Self::Fs {
+        self
+    }
+}
+
+/// A batch's primary SFTP session plus any temporary extra connections opened
+/// for throughput. Dropping the pool closes the extra connections.
+pub(crate) struct SftpPool {
+    clients: Vec<Arc<SftpClient>>,
+}
+
+impl SftpPool {
+    pub(crate) fn new(primary: Arc<SftpClient>, extras: Vec<Arc<SftpClient>>) -> Self {
+        let mut clients = Vec::with_capacity(1 + extras.len());
+        clients.push(primary);
+        clients.extend(extras);
+        Self { clients }
+    }
+}
+
+impl RemoteFsPool for SftpPool {
+    type Fs = SftpClient;
+
+    fn len(&self) -> usize {
+        self.clients.len()
+    }
+
+    fn session(&self, index: usize) -> &SftpClient {
+        &self.clients[index % self.clients.len()]
+    }
+}
+
 pub(crate) struct SftpClient {
     raw: RawSftpSession,
     ssh: Option<SshHandle>,
