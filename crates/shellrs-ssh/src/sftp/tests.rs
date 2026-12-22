@@ -3055,7 +3055,11 @@ struct TestPool(Vec<PooledSession>);
 
 impl TestPool {
     fn new(nodes: std::rc::Rc<RefCell<BTreeMap<String, Node>>>, count: usize) -> Self {
-        Self((0..count).map(|_| PooledSession::new(nodes.clone())).collect())
+        Self(
+            (0..count)
+                .map(|_| PooledSession::new(nodes.clone()))
+                .collect(),
+        )
     }
 }
 
@@ -3135,8 +3139,8 @@ fn single_large_file_download_stripes_across_pool_sessions() {
         insert_file(&nodes, "/srv/large.bin", payload.clone());
         let pool = TestPool::new(nodes, 3);
         let answers = Answers::new(vec![]);
-        let request = DownloadRequest::new(vec![remote_path("/srv/large.bin")], out.clone())
-            .unwrap();
+        let request =
+            DownloadRequest::new(vec![remote_path("/srv/large.bin")], out.clone()).unwrap();
         let mut batch = DownloadBatch::scan(
             &request,
             "test@remote",

@@ -29,9 +29,7 @@ use crate::cli::{AgentKind, BinaryStatus, CliIntegration, IntegrationStatus, Ski
 use crate::explorer::{FileIcon, FileIconKind};
 use crate::host::HostStore;
 use crate::i18n::t;
-use crate::sftp::{
-    DEFAULT_MULTI_CONNECTION, DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE,
-};
+use crate::sftp::{DEFAULT_MULTI_CONNECTION, DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
 use crate::shared::{ClosableTabTitle, Segment, SegmentedControl, close_tab_items, tab_bar_suffix};
 use crate::sync::SyncService;
 use crate::terminal::{
@@ -869,10 +867,8 @@ fn sftp_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
                         },
                         move |on, cx| {
                             multi_conn_writer.update(cx, |store, cx| {
-                                store.update(
-                                    |settings| settings.transfers.multi_connection = on,
-                                    cx,
-                                )
+                                store
+                                    .update(|settings| settings.transfers.multi_connection = on, cx)
                             });
                         },
                     )

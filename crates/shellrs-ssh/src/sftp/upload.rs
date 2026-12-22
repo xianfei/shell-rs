@@ -980,7 +980,9 @@ impl<P: RemoteFsPool> Upload<'_, P> {
             if matches!(
                 record.phase,
                 PublishPhase::Publishing | PublishPhase::Published
-            ) && self.matches_expected_item(fs, &record.target, record).await?
+            ) && self
+                .matches_expected_item(fs, &record.target, record)
+                .await?
             {
                 self.cleanup(fs, record).await?;
                 return Ok(true);

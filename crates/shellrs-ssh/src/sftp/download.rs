@@ -739,29 +739,28 @@ impl<P: RemoteFsPool> Download<'_, P> {
             .run(self.pool.session(slot).open_read(&item.source))
             .await?;
         let mut handles = vec![(slot, primary_handle)];
-        let extra_guard = if size.saturating_sub(offset) >= MULTI_CONN_FILE_THRESHOLD
-            && self.pool.len() > 1
-        {
-            let guard = self.acquire_idle_slots(slot);
-            for &extra_slot in &guard.slots {
-                match control
-                    .run(self.pool.session(extra_slot).open_read(&item.source))
-                    .await
-                {
-                    Ok(handle) => handles.push((extra_slot, handle)),
-                    Err(error) if error.is::<Cancelled>() || is_network_error(&error) => {
-                        for (s, h) in &handles {
-                            let _ = self.pool.session(*s).close(h).await;
+        let extra_guard =
+            if size.saturating_sub(offset) >= MULTI_CONN_FILE_THRESHOLD && self.pool.len() > 1 {
+                let guard = self.acquire_idle_slots(slot);
+                for &extra_slot in &guard.slots {
+                    match control
+                        .run(self.pool.session(extra_slot).open_read(&item.source))
+                        .await
+                    {
+                        Ok(handle) => handles.push((extra_slot, handle)),
+                        Err(error) if error.is::<Cancelled>() || is_network_error(&error) => {
+                            for (s, h) in &handles {
+                                let _ = self.pool.session(*s).close(h).await;
+                            }
+                            return Err(error);
                         }
-                        return Err(error);
+                        Err(_) => {}
                     }
-                    Err(_) => {}
                 }
-            }
-            Some(guard)
-        } else {
-            None
-        };
+                Some(guard)
+            } else {
+                None
+            };
         let result: Result<()> = async {
             let mut local = tokio::fs::OpenOptions::new()
                 .create(true)
