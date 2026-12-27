@@ -2,7 +2,7 @@ use super::{
     EntryKind, FileMetadata, RESUME_THRESHOLD, Reason, RemotePath, SftpError, TransferAnswer,
     TransferChoice, TransferDetail, TransferDirection, TransferPhase, TransferQuestionKind, Trash,
     UploadError, UploadRequest,
-    client::{RemoteFs, is_network_error},
+    client::{RemoteFs, RemoteFsPool, is_network_error},
     control::{Cancelled, TargetGuard, TransferControl},
     file_size,
     journal::{Journal, PublishPhase, ResumeRecord, SourceMetadata},
@@ -20,7 +20,8 @@ use std::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 const CHUNK: usize = 32 * 1024;
-const MAX_IN_FLIGHT: usize = 16;
+const MAX_IN_FLIGHT: usize = 64;
+const IO_BUFFER_SIZE: usize = 1024 * 1024;
 
 /// An item that went up, whose source goes to the trash in the end.
 struct Sent {
@@ -204,12 +205,27 @@ impl UploadBatch {
     pub fn is_complete(&self) -> bool {
         self.pending.is_empty()
     }
-    pub async fn run<F: RemoteFs>(&mut self, fs: &F, control: &TransferControl) -> Result<()> {
+    /// How many SFTP sessions this batch can usefully keep busy.
+    pub fn desired_connections(&self) -> usize {
+        let limit = parallel::parallel_transfers();
+        let files = self
+            .items
+            .iter()
+            .filter(|item| item.metadata.kind() == EntryKind::File)
+            .count();
+        files.min(limit).max(1)
+    }
+    pub async fn run<P: RemoteFsPool>(
+        &mut self,
+        pool: &P,
+        control: &TransferControl,
+    ) -> Result<()> {
         self.meter.phase(TransferPhase::Transferring, control);
         // Its borrows of the batch end with the block.
         let result = {
             let upload = Upload {
-                fs,
+                pool,
+                in_use: RefCell::new(vec![0; pool.len().max(1)]),
                 control,
                 endpoint: &self.endpoint,
                 host_key: &self.host_key,
@@ -330,9 +346,22 @@ impl UploadBatch {
     }
 }
 
+struct SlotGuard<'a> {
+    in_use: &'a RefCell<Vec<usize>>,
+    slot: usize,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.in_use.borrow_mut();
+        counts[self.slot] = counts[self.slot].saturating_sub(1);
+    }
+}
+
 /// One run of a batch: what its items share while several are in flight.
-struct Upload<'a, R> {
-    fs: &'a R,
+struct Upload<'a, P> {
+    pool: &'a P,
+    in_use: RefCell<Vec<usize>>,
     control: &'a TransferControl,
     endpoint: &'a str,
     host_key: &'a str,
@@ -353,7 +382,26 @@ struct Upload<'a, R> {
     asking: tokio::sync::Mutex<()>,
 }
 
-impl<R: RemoteFs> Upload<'_, R> {
+impl<P: RemoteFsPool> Upload<'_, P> {
+    fn acquire_slot(&self) -> (usize, SlotGuard<'_>) {
+        let slot = {
+            let mut counts = self.in_use.borrow_mut();
+            let (slot, _) = counts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, count)| **count)
+                .unwrap_or((0, &0));
+            counts[slot] += 1;
+            slot
+        };
+        (
+            slot,
+            SlotGuard {
+                in_use: &self.in_use,
+                slot,
+            },
+        )
+    }
     /// Whether `next` goes in a folder that is still being made.
     fn waits(&self, next: usize, running: &[usize]) -> bool {
         let items = self.items.borrow();
@@ -378,6 +426,8 @@ impl<R: RemoteFs> Upload<'_, R> {
             format!("{}\0{}", self.endpoint, item.target),
             UploadError::TargetBusy,
         )?;
+        let (slot, _slot_guard) = self.acquire_slot();
+        let fs = self.pool.session(slot);
         loop {
             let blocked = self
                 .blocked_directories
@@ -392,7 +442,7 @@ impl<R: RemoteFs> Upload<'_, R> {
                 if self.trashes {
                     self.note_version(&item).await?;
                 }
-                match self.upload_item(&item, file).await {
+                match self.upload_item(fs, &item, file).await {
                     Ok(done) => {
                         let target = item.target.to_string();
                         let detail = if done {
@@ -575,7 +625,7 @@ impl<R: RemoteFs> Upload<'_, R> {
         Ok(answer.choice() == TransferChoice::Overwrite)
     }
 
-    async fn upload_item(&self, item: &UploadItem, file: FileId) -> Result<bool> {
+    async fn upload_item(&self, fs: &P::Fs, item: &UploadItem, file: FileId) -> Result<bool> {
         let existing_record = self
             .journal
             .load(self.endpoint, &item.source, &item.target)
@@ -593,9 +643,9 @@ impl<R: RemoteFs> Upload<'_, R> {
                 if answer.choice() != TransferChoice::Restart {
                     return Ok(false);
                 }
-                self.discard_record(record).await?;
+                self.discard_record(fs, record).await?;
             }
-            return self.make_directory(item).await;
+            return self.make_directory(fs, item).await;
         }
         if item.metadata.kind() == EntryKind::Other {
             bail!(UploadError::SpecialFile);
@@ -605,19 +655,19 @@ impl<R: RemoteFs> Upload<'_, R> {
             && item.metadata.kind() == EntryKind::File
             && item.metadata.size() < RESUME_THRESHOLD
         {
-            match self.upload_small(item, file).await? {
+            match self.upload_small(fs, item, file).await? {
                 Small::Settled(done) => return Ok(done),
                 Small::Replace { approved: answered } => approved = answered,
             }
         }
-        self.upload_resumable(item, existing_record, approved, file)
+        self.upload_resumable(fs, item, existing_record, approved, file)
             .await
     }
 
     /// Make a folder, unless it is there already; in a folder this batch
     /// made, it cannot be.
-    async fn make_directory(&self, item: &UploadItem) -> Result<bool> {
-        let (fs, control) = (self.fs, self.control);
+    async fn make_directory(&self, fs: &P::Fs, item: &UploadItem) -> Result<bool> {
+        let control = self.control;
         if !self
             .made_directories
             .borrow()
@@ -654,8 +704,8 @@ impl<R: RemoteFs> Upload<'_, R> {
     /// about, and a file then written over in place. A link in the way, or
     /// a file that cannot be written over (a read-only one), is replaced the
     /// resumable way instead, which moves it aside.
-    async fn upload_small(&self, item: &UploadItem, file: FileId) -> Result<Small> {
-        let (fs, control, target) = (self.fs, self.control, &item.target);
+    async fn upload_small(&self, fs: &P::Fs, item: &UploadItem, file: FileId) -> Result<Small> {
+        let (control, target) = (self.control, &item.target);
         let again = self.written.borrow().get(target).copied();
         let (handle, made) = if let Some(made) = again {
             (control.run(fs.open_replace(target)).await?, made)
@@ -663,7 +713,7 @@ impl<R: RemoteFs> Upload<'_, R> {
             let existing = if self.sync {
                 // A sync looks first, to leave what is the same alone.
                 let existing = control.run(fs.metadata(target)).await?;
-                if self.unchanged(item, existing.as_ref()).await? {
+                if self.unchanged(fs, item, existing.as_ref()).await? {
                     return Ok(Small::Settled(false));
                 }
                 existing
@@ -671,7 +721,7 @@ impl<R: RemoteFs> Upload<'_, R> {
                 match control.run(fs.open(target, true)).await {
                     Ok(handle) => {
                         self.written.borrow_mut().insert(target.clone(), true);
-                        let done = self.write_small(item, &handle, true, file).await?;
+                        let done = self.write_small(fs, item, &handle, true, file).await?;
                         return Ok(Small::Settled(done));
                     }
                     Err(error) if is_network_error(&error) || error.is::<Cancelled>() => {
@@ -704,7 +754,7 @@ impl<R: RemoteFs> Upload<'_, R> {
             }
         };
         self.written.borrow_mut().insert(target.clone(), made);
-        let done = self.write_small(item, &handle, made, file).await?;
+        let done = self.write_small(fs, item, &handle, made, file).await?;
         Ok(Small::Settled(done))
     }
 
@@ -714,16 +764,16 @@ impl<R: RemoteFs> Upload<'_, R> {
     /// as WinSCP removes it: nothing resumes it.
     async fn write_small(
         &self,
+        fs: &P::Fs,
         item: &UploadItem,
         handle: &SftpHandle,
         made: bool,
         file: FileId,
     ) -> Result<bool> {
-        let fs = self.fs;
         let sent = async {
             let mut local = tokio::fs::File::open(&item.source).await?;
             let metadata = local_metadata(&local.metadata().await?);
-            self.send(&mut local, handle, 0, metadata.size(), file)
+            self.send(fs, &mut local, handle, 0, metadata.size(), file)
                 .await?;
             Ok::<_, anyhow::Error>(metadata)
         }
@@ -755,14 +805,16 @@ impl<R: RemoteFs> Upload<'_, R> {
     /// several writes at once.
     async fn send(
         &self,
+        fs: &P::Fs,
         local: &mut tokio::fs::File,
         handle: &SftpHandle,
         offset: u64,
         size: u64,
         file: FileId,
     ) -> Result<()> {
-        let (fs, control) = (self.fs, self.control);
+        let control = self.control;
         local.seek(std::io::SeekFrom::Start(offset)).await?;
+        let mut reader = tokio::io::BufReader::with_capacity(IO_BUFFER_SIZE, local);
         self.meter.borrow_mut().advance(file, 0, offset, control);
         let mut next_offset = offset;
         let mut sent = offset;
@@ -772,7 +824,7 @@ impl<R: RemoteFs> Upload<'_, R> {
                 control.check()?;
                 let length = (size - next_offset).min(CHUNK as u64) as usize;
                 let mut bytes = vec![0; length];
-                local.read_exact(&mut bytes).await?;
+                reader.read_exact(&mut bytes).await?;
                 let write_offset = next_offset;
                 next_offset += length as u64;
                 writes.push(async move {
@@ -795,12 +847,13 @@ impl<R: RemoteFs> Upload<'_, R> {
     /// `approved` when replacing what is there was agreed to already.
     async fn upload_resumable(
         &self,
+        fs: &P::Fs,
         item: &UploadItem,
         existing_record: Option<ResumeRecord>,
         approved: bool,
         file: FileId,
     ) -> Result<bool> {
-        let (fs, control) = (self.fs, self.control);
+        let control = self.control;
         // What is at the temporary name, when this try looked already.
         let mut partial = None;
         let mut record = if let Some(record) = existing_record {
@@ -816,8 +869,8 @@ impl<R: RemoteFs> Upload<'_, R> {
                 match answer.choice() {
                     TransferChoice::Skip => return Ok(false),
                     TransferChoice::Restart => {
-                        self.discard_record(&record).await?;
-                        return Box::pin(self.upload_item(item, file)).await;
+                        self.discard_record(fs, &record).await?;
+                        return Box::pin(self.upload_item(fs, item, file)).await;
                     }
                     _ => {}
                 }
@@ -834,7 +887,7 @@ impl<R: RemoteFs> Upload<'_, R> {
             } else {
                 control.run(fs.metadata(&item.target)).await?
             };
-            if self.sync && self.unchanged(item, original.as_ref()).await? {
+            if self.sync && self.unchanged(fs, item, original.as_ref()).await? {
                 return Ok(false);
             }
             if !approved && !self.approve(&item.target, &original, false).await? {
@@ -889,7 +942,7 @@ impl<R: RemoteFs> Upload<'_, R> {
             .borrow_mut()
             .insert(item.target.clone());
         if record.phase != PublishPhase::Writing {
-            return self.recover_publish(&mut record).await;
+            return self.recover_publish(fs, &mut record).await;
         }
         let uploaded = if item.metadata.kind() == EntryKind::File {
             if partial.is_none() {
@@ -898,7 +951,7 @@ impl<R: RemoteFs> Upload<'_, R> {
                     Some(control.run(SourceMetadata::read(&item.source)).await?);
                 self.journal.save(&record).await?;
             }
-            self.upload_file(item, &record, partial, file).await
+            self.upload_file(fs, item, &record, partial, file).await
         } else {
             let target = record
                 .link_target
@@ -925,24 +978,29 @@ impl<R: RemoteFs> Upload<'_, R> {
                 )
                 .await?;
             if answer.choice() == TransferChoice::Restart {
-                self.discard_record(&record).await?;
-                return Box::pin(self.upload_item(item, file)).await;
+                self.discard_record(fs, &record).await?;
+                return Box::pin(self.upload_item(fs, item, file)).await;
             }
             return Ok(false);
         }
         // The temporary is whole. Nothing records it: another try of a file
         // still being written finds nothing left to write.
         let current = control.run(fs.metadata(&record.target)).await?;
-        if !self.confirm_target(&mut record, current).await? {
+        if !self.confirm_target(fs, &mut record, current).await? {
             return Ok(false);
         }
-        self.publish(&mut record, false).await
+        self.publish(fs, &mut record, false).await
     }
     /// For a sync: whether `remote`, what is at the item's target, is
     /// already what the item is. A file of the same size and modification
     /// time (an upload gives the copy the local file's), a link to the same
     /// place. A side that does not say when it was modified has changed.
-    async fn unchanged(&self, item: &UploadItem, remote: Option<&FileMetadata>) -> Result<bool> {
+    async fn unchanged(
+        &self,
+        fs: &P::Fs,
+        item: &UploadItem,
+        remote: Option<&FileMetadata>,
+    ) -> Result<bool> {
         let Some(remote) = remote else {
             return Ok(false);
         };
@@ -955,7 +1013,7 @@ impl<R: RemoteFs> Upload<'_, R> {
             }
             (EntryKind::Symlink, EntryKind::Symlink) => {
                 let here = tokio::fs::read_link(&item.source).await?;
-                let there = self.control.run(self.fs.readlink(&item.target)).await?;
+                let there = self.control.run(fs.readlink(&item.target)).await?;
                 here.to_str() == Some(there.as_str())
             }
             _ => false,
@@ -965,12 +1023,13 @@ impl<R: RemoteFs> Upload<'_, R> {
     /// ends. `partial` is what is there, when looked at already.
     async fn upload_file(
         &self,
+        fs: &P::Fs,
         item: &UploadItem,
         record: &ResumeRecord,
         partial: Option<Option<FileMetadata>>,
         file: FileId,
     ) -> Result<()> {
-        let (fs, control) = (self.fs, self.control);
+        let control = self.control;
         let source_metadata = record
             .source_metadata
             .clone()
@@ -992,6 +1051,7 @@ impl<R: RemoteFs> Upload<'_, R> {
         let sent = async {
             let mut local = tokio::fs::File::open(&item.source).await?;
             self.send(
+                fs,
                 &mut local,
                 &handle,
                 resume_offset,
@@ -1034,10 +1094,11 @@ impl<R: RemoteFs> Upload<'_, R> {
     }
     async fn matches_expected_item(
         &self,
+        fs: &P::Fs,
         path: &RemotePath,
         record: &ResumeRecord,
     ) -> Result<bool> {
-        let (fs, control) = (self.fs, self.control);
+        let control = self.control;
         let Some(metadata) = control.run(fs.metadata(path)).await? else {
             return Ok(false);
         };
@@ -1052,16 +1113,18 @@ impl<R: RemoteFs> Upload<'_, R> {
     }
     /// Carry on with a record whose temporary was written whole by an
     /// earlier try, from wherever that try got to.
-    async fn recover_publish(&self, record: &mut ResumeRecord) -> Result<bool> {
-        let (fs, control) = (self.fs, self.control);
+    async fn recover_publish(&self, fs: &P::Fs, record: &mut ResumeRecord) -> Result<bool> {
+        let control = self.control;
         let temporary = control.run(fs.metadata(&record.temporary)).await?;
         if temporary.is_none() {
             if matches!(
                 record.phase,
                 PublishPhase::Publishing | PublishPhase::Published
-            ) && self.matches_expected_item(&record.target, record).await?
+            ) && self
+                .matches_expected_item(fs, &record.target, record)
+                .await?
             {
-                self.cleanup(record).await?;
+                self.cleanup(fs, record).await?;
                 return Ok(true);
             }
             // We cannot infer success from a lost reply. A backup may still be
@@ -1074,7 +1137,7 @@ impl<R: RemoteFs> Upload<'_, R> {
             bail!(UploadError::PublishUnconfirmed);
         }
         if !self
-            .matches_expected_item(&record.temporary, record)
+            .matches_expected_item(fs, &record.temporary, record)
             .await?
         {
             bail!(UploadError::TemporaryChanged);
@@ -1090,15 +1153,16 @@ impl<R: RemoteFs> Upload<'_, R> {
             }
             record.phase = PublishPhase::BackedUp;
             self.journal.save(record).await?;
-        } else if !self.confirm_target(record, current).await? {
+        } else if !self.confirm_target(fs, record, current).await? {
             return Ok(false);
         }
-        self.publish(record, backup.is_some()).await
+        self.publish(fs, record, backup.is_some()).await
     }
     /// Whether the target is still what was approved for replacing, `current`
     /// being what is there now; one that changed is asked about again.
     async fn confirm_target(
         &self,
+        fs: &P::Fs,
         record: &mut ResumeRecord,
         current: Option<FileMetadata>,
     ) -> Result<bool> {
@@ -1106,14 +1170,14 @@ impl<R: RemoteFs> Upload<'_, R> {
             return Ok(true);
         }
         if !self.approve(&record.target, &current, true).await? {
-            self.discard_record(record).await?;
+            self.discard_record(fs, record).await?;
             return Ok(false);
         }
         record.original = current;
         self.journal.save(record).await?;
         if let Some(source_metadata) = &record.source_metadata {
             self.control
-                .run(self.fs.attributes(
+                .run(fs.attributes(
                     &record.temporary,
                     u32::try_from(source_metadata.modified_ns / 1_000_000_000).ok(),
                     record.original.as_ref().and_then(FileMetadata::permissions),
@@ -1126,8 +1190,13 @@ impl<R: RemoteFs> Upload<'_, R> {
     /// one is moved aside first and removed once the new one is in its
     /// place: no `posix-rename@openssh.com`. `backed_up` when an earlier try
     /// moved it aside already.
-    async fn publish(&self, record: &mut ResumeRecord, backed_up: bool) -> Result<bool> {
-        let (fs, control) = (self.fs, self.control);
+    async fn publish(
+        &self,
+        fs: &P::Fs,
+        record: &mut ResumeRecord,
+        backed_up: bool,
+    ) -> Result<bool> {
+        let control = self.control;
         let backup = backed_up || record.original.is_some();
         if !backed_up && record.original.is_some() {
             record.phase = PublishPhase::BackingUp;
@@ -1156,23 +1225,23 @@ impl<R: RemoteFs> Upload<'_, R> {
         // A record that says `Publishing` already tells another try to remove
         // the backup; without one there is nothing left to do.
         if backup {
-            self.cleanup(record).await?;
+            self.cleanup(fs, record).await?;
         } else {
             self.journal.remove(record).await?;
         }
         Ok(true)
     }
-    async fn cleanup(&self, record: &ResumeRecord) -> Result<()> {
-        if let Some(backup) = self.fs.metadata(&record.backup).await? {
+    async fn cleanup(&self, fs: &P::Fs, record: &ResumeRecord) -> Result<()> {
+        if let Some(backup) = fs.metadata(&record.backup).await? {
             if Some(backup) != record.original {
                 bail!(UploadError::BackupChangedAfterPublish);
             }
-            self.fs.remove(&record.backup).await?;
+            fs.remove(&record.backup).await?;
         }
         self.journal.remove(record).await
     }
-    async fn discard_record(&self, record: &ResumeRecord) -> Result<()> {
-        discard_record(self.fs, self.journal, self.endpoint, self.host_key, record).await
+    async fn discard_record(&self, fs: &P::Fs, record: &ResumeRecord) -> Result<()> {
+        discard_record(fs, self.journal, self.endpoint, self.host_key, record).await
     }
 }
 

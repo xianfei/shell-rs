@@ -11,11 +11,14 @@ use std::{
     collections::VecDeque,
     future::Future,
     ops::RangeInclusive,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// 最大同时传输数量 until the user changes it.
 pub const DEFAULT_PARALLEL_TRANSFERS: usize = 3;
+/// Whether batches may open additional SSH/SFTP connections automatically
+/// when the server accepts non-interactive logins.
+pub const DEFAULT_MULTI_CONNECTION: bool = true;
 /// What 最大同时传输数量 offers.
 pub const PARALLEL_TRANSFERS_RANGE: RangeInclusive<usize> = 1..=10;
 
@@ -24,6 +27,7 @@ pub const PARALLEL_TRANSFERS_RANGE: RangeInclusive<usize> = 1..=10;
 /// read settings from, so `settings::apply` leaves it here; a running batch
 /// goes by a new number from its next item on.
 static PARALLEL_TRANSFERS: AtomicUsize = AtomicUsize::new(DEFAULT_PARALLEL_TRANSFERS);
+static MULTI_CONNECTION: AtomicBool = AtomicBool::new(DEFAULT_MULTI_CONNECTION);
 
 pub fn set_parallel_transfers(count: usize) {
     PARALLEL_TRANSFERS.store(
@@ -37,6 +41,14 @@ pub fn set_parallel_transfers(count: usize) {
 
 pub(crate) fn parallel_transfers() -> usize {
     PARALLEL_TRANSFERS.load(Ordering::Relaxed)
+}
+
+pub fn set_multi_connection(enabled: bool) {
+    MULTI_CONNECTION.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn multi_connection() -> bool {
+    MULTI_CONNECTION.load(Ordering::Relaxed)
 }
 
 /// Run the items `pending` lists, in its order, up to `limit()` at once.

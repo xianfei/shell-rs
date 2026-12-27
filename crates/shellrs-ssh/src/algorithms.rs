@@ -67,15 +67,35 @@ const LEGACY_CIPHERS: &[cipher::Name] = &[
     cipher::AES_256_CBC,
 ];
 
+/// Ciphers preferred ahead of russh's default order so x86/ARM hardware AES
+/// acceleration is used before ChaCha20 on high-throughput links.
+const FAST_CIPHERS: &[cipher::Name] = &[cipher::AES_128_GCM, cipher::AES_256_GCM];
+
+fn ordered_ciphers(defaults: &[cipher::Name], legacy: bool) -> Vec<cipher::Name> {
+    let mut order: Vec<cipher::Name> = FAST_CIPHERS
+        .iter()
+        .copied()
+        .filter(|name| defaults.contains(name))
+        .collect();
+    for name in defaults {
+        if !order.contains(name) {
+            order.push(*name);
+        }
+    }
+    if legacy {
+        order.extend_from_slice(LEGACY_CIPHERS);
+    }
+    order
+}
+
 /// What ShellRS offers a server, with the old algorithms last when
 /// `legacy`.
 pub(crate) fn preferred(legacy: bool) -> russh::Preferred {
     let defaults = russh::Preferred::default();
     let old_kex: &[kex::Name] = if legacy { LEGACY_KEX } else { &[] };
-    let old_ciphers: &[cipher::Name] = if legacy { LEGACY_CIPHERS } else { &[] };
     russh::Preferred {
         kex: [KEX_ORDER, old_kex, KEX_EXTENSIONS].concat().into(),
-        cipher: [&defaults.cipher[..], old_ciphers].concat().into(),
+        cipher: ordered_ciphers(&defaults.cipher, legacy).into(),
         mac: Cow::Borrowed(MAC_ORDER),
         ..defaults
     }
@@ -379,5 +399,22 @@ mod tests {
             error(),
         );
         assert!(!host_needs_legacy_algorithms(&at_jump));
+    }
+
+    #[test]
+    fn aes_gcm_ciphers_are_preferred_ahead_of_defaults() {
+        let defaults = russh::Preferred::default();
+        let usual = preferred(false);
+        assert_eq!(usual.cipher.len(), defaults.cipher.len());
+        let expected_prefix: Vec<cipher::Name> = FAST_CIPHERS
+            .iter()
+            .copied()
+            .filter(|name| defaults.cipher.contains(name))
+            .collect();
+        assert!(!expected_prefix.is_empty());
+        assert_eq!(&usual.cipher[..expected_prefix.len()], &expected_prefix[..]);
+        for cipher in defaults.cipher.iter() {
+            assert!(usual.cipher.contains(cipher));
+        }
     }
 }

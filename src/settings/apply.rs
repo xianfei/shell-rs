@@ -167,6 +167,7 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
 
     // For the SFTP worker threads, which have no app to look in.
     crate::sftp::set_parallel_transfers(settings.transfers.parallel);
+    crate::sftp::set_multi_connection(settings.transfers.multi_connection);
 
     // The SFTP lists observe it and list their rows again.
     if cx.try_global::<ShowHiddenFiles>() != Some(&settings.show_hidden) {
